@@ -12,12 +12,23 @@ use std::io::{Read as _, Write as _};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
+use tracing::{error, warn};
 
 const CREATE_PATH: &str = "/api/v1/services/aigc/video-generation/video-synthesis";
 const TASK_PATH: &str = "/api/v1/tasks/";
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(180);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
+/// 统一失败出口：先打一条错误日志，再把原始错误交给调用方。
+///
+/// 界面上只能显示一行提示，排查问题时还得靠日志里的完整错误链。
+fn traced<T>(stage: &'static str, result: Result<T>) -> Result<T> {
+    if let Err(error) = &result {
+        error!(stage, "{error:#}");
+    }
+    result
+}
 
 fn agent(timeout: Duration) -> ureq::Agent {
     ureq::Agent::config_builder()
@@ -149,6 +160,10 @@ struct QueryOutput {
 
 /// 创建视频生成任务，返回 `task_id`。
 pub fn create_task(config: &Config, request: &CreateRequest) -> Result<String> {
+    traced("create_task", create_task_impl(config, request))
+}
+
+fn create_task_impl(config: &Config, request: &CreateRequest) -> Result<String> {
     let api_key = config.api_key.trim();
     if api_key.is_empty() {
         bail!("请先填写 API Key");
@@ -167,7 +182,7 @@ pub fn create_task(config: &Config, request: &CreateRequest) -> Result<String> {
         Err(error) => bail!("请求创建任务失败（{url}）：{error}"),
     };
     let status = response.status().as_u16();
-    let body = response.body_mut().read_to_string().unwrap_or_default();
+    let body = read_body(&mut response.body_mut().as_reader(), "创建任务");
 
     let envelope: CreateEnvelope = serde_json::from_str(&body).map_err(|_| {
         anyhow!(
@@ -199,6 +214,10 @@ pub fn create_task(config: &Config, request: &CreateRequest) -> Result<String> {
 
 /// 查询一次任务状态。
 pub fn query_task(config: &Config, task_id: &str) -> Result<TaskOutcome> {
+    traced("query_task", query_task_impl(config, task_id))
+}
+
+fn query_task_impl(config: &Config, task_id: &str) -> Result<TaskOutcome> {
     let api_key = config.api_key.trim();
     let url = format!("{}{TASK_PATH}{task_id}", config.endpoint_base());
 
@@ -208,7 +227,7 @@ pub fn query_task(config: &Config, task_id: &str) -> Result<TaskOutcome> {
         .call()
         .with_context(|| format!("查询任务失败（{url}）"))?;
     let status = response.status().as_u16();
-    let body = response.body_mut().read_to_string().unwrap_or_default();
+    let body = read_body(&mut response.body_mut().as_reader(), "查询任务");
 
     let envelope: QueryEnvelope = serde_json::from_str(&body)
         .map_err(|_| anyhow!("查询返回的不是 JSON（HTTP {status}）：{}", truncate(&body)))?;
@@ -240,13 +259,16 @@ pub fn query_task(config: &Config, task_id: &str) -> Result<TaskOutcome> {
                 usage: envelope.usage.clone(),
             })
         }
-        "FAILED" | "CANCELED" => Ok(TaskOutcome::Failed {
-            code: output.code.clone().unwrap_or_else(|| "Unknown".to_string()),
-            message: output
+        "FAILED" | "CANCELED" => {
+            let code = output.code.clone().unwrap_or_else(|| "Unknown".to_string());
+            let message = output
                 .message
                 .clone()
-                .unwrap_or_else(|| "任务执行失败".to_string()),
-        }),
+                .unwrap_or_else(|| "任务执行失败".to_string());
+            // 服务端明确报错，但流程上仍算一次有效的终态，记一条告警方便回溯
+            warn!(code, message, "视频生成任务未成功完成");
+            Ok(TaskOutcome::Failed { code, message })
+        }
         "UNKNOWN" => bail!("任务不存在或已过期（task_id 有效期 24 小时）"),
         other => bail!("未知任务状态：{other}"),
     }
@@ -259,15 +281,30 @@ pub fn download_video(
     received: &AtomicU64,
     total: &AtomicU64,
 ) -> Result<u64> {
+    traced(
+        "download_video",
+        download_video_impl(url, destination, received, total),
+    )
+}
+
+fn download_video_impl(
+    url: &str,
+    destination: &Path,
+    received: &AtomicU64,
+    total: &AtomicU64,
+) -> Result<u64> {
     if let Some(parent) = destination.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("无法创建输出目录 {}", parent.display()))?;
     }
 
-    let response = agent(DOWNLOAD_TIMEOUT).get(url).call()?;
+    let response = agent(DOWNLOAD_TIMEOUT)
+        .get(url)
+        .call()
+        .with_context(|| format!("请求下载地址失败（{url}）"))?;
     let status = response.status().as_u16();
     if status >= 400 {
-        bail!("下载视频失败，HTTP {status}");
+        bail!("下载视频失败，HTTP {status}（{url}）");
     }
 
     if let Some(length) = response
@@ -287,16 +324,33 @@ pub fn download_video(
     let mut buffer = vec![0u8; 128 * 1024];
     let mut written: u64 = 0;
     loop {
-        let read = reader.read(&mut buffer)?;
+        let read = reader
+            .read(&mut buffer)
+            .with_context(|| format!("已下载 {written} 字节时读取中断（{url}）"))?;
         if read == 0 {
             break;
         }
-        file.write_all(&buffer[..read])?;
+        file.write_all(&buffer[..read])
+            .with_context(|| format!("写入 {} 失败", destination.display()))?;
         written += read as u64;
         received.store(written, Ordering::Relaxed);
     }
-    file.flush()?;
+    file.flush()
+        .with_context(|| format!("写入 {} 失败", destination.display()))?;
     Ok(written)
+}
+
+/// 读取响应体。拿不到正文时不该连带整条请求报废，
+/// 但要留下痕迹——否则后续的「不是 JSON」错误会缺少原始信息。
+fn read_body(body: &mut dyn std::io::Read, stage: &'static str) -> String {
+    let mut text = String::new();
+    match body.read_to_string(&mut text) {
+        Ok(_) => text,
+        Err(error) => {
+            warn!(stage, %error, "读取响应体失败");
+            String::new()
+        }
+    }
 }
 
 fn truncate(text: &str) -> String {

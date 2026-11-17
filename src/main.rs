@@ -18,7 +18,7 @@
 //! | [`templates`] | 提示词模版（`video_gen_prompt` 目录下的 `*.prompt.txt`） |
 //! | [`templates_ui`] | 提示词模版管理弹窗与新建模版弹窗 |
 //! | [`ui`] | 展示层公共件：主题取色、卡片、表单行、分段选择器 |
-#![cfg_attr(windows, windows_subsystem = "windows")]
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod api;
 mod app;
@@ -51,6 +51,8 @@ fn main() {
     } else {
         None
     };
+
+    tracing_subscriber::fmt::init();
 
     gpui_kit::application()
         // 完整图标库：模版列表要用到默认包里没有的铅笔 / 垃圾桶图标
