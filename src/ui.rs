@@ -67,6 +67,10 @@ pub fn hint(p: &Palette, text: impl Into<SharedString>) -> AnyElement {
 }
 
 /// 卡片：可选标题 + 可选副标题 + 内容。
+///
+/// `title` 会作为标题的 ElementId 的一部分，因此同一帧里渲染的多个卡片
+/// 必须使用互不相同的标题：`Label::new` 默认用调用点作为 id，本函数又是
+/// 同一个调用点，标题相同就会撞 id（debug 版接入无障碍时直接 panic）。
 pub fn section(
     p: &Palette,
     title: Option<&'static str>,
@@ -75,7 +79,9 @@ pub fn section(
 ) -> AnyElement {
     let mut head: gpui_kit::Div = v_flex().gap_1();
     if let Some(title) = title {
-        head = head.child(Label::new(title));
+        head = head.child(Label::new(title).id(ElementId::Name(
+            format!("section-title:{title}").into(),
+        )));
     }
     if let Some(subtitle) = subtitle {
         head = head.child(hint(p, subtitle));

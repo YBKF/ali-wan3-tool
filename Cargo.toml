@@ -8,7 +8,7 @@ anyhow = "1"
 app-single-instance = "0.1"
 base64 = "0.22"
 chrono = "0.4"
-gpui-kit = "0.8"
+gpui-kit = { version = "0.13", features = ["gpui-fast"] }
 image = { version = "0.25", default-features = false, features = ["bmp", "jpeg", "png", "webp"] }
 log = "0.4"
 semver = "1"

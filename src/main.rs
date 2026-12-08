@@ -61,7 +61,7 @@ fn main() {
             gpui_kit::init(cx);
 
             let options = WindowOptions {
-                window_bounds: Some(WindowBounds::centered(size(px(1180.), px(880.)), cx)),
+                window_bounds: Some(WindowBounds::centered(None, size(px(1180.), px(880.)), cx)),
                 window_min_size: Some(size(px(960.), px(640.))),
                 titlebar: Some(TitlebarOptions {
                     title: Some(SharedString::from("万相 3.0 视频生成工具")),
@@ -71,14 +71,24 @@ fn main() {
                 ..Default::default()
             };
 
-            let (window, _view) = gpui_kit::open_window(options, cx, |window, cx| {
-                cx.new(|cx| app::WanApp::new(window, cx))
-            })
-            .expect("无法创建主窗口");
+            // 从 gpui-kit v0.13 起打开窗口是异步的：任务完成后才拿到窗口句柄，
+            // 因此单实例的唤醒轮询也放到同一个任务里注册。
+            // 任务被丢弃会取消开窗，所以必须 detach。
+            cx.spawn(async move |cx| {
+                let (window, _) = cx
+                    .update(|cx| {
+                        gpui_kit::open_window(options, cx, |window, cx| {
+                            cx.new(|cx| app::WanApp::new(window, cx))
+                        })
+                    })
+                    .await?;
 
-            // 第二次启动时把主窗口恢复到最前；没开单实例模式就没有监听的必要
-            if let Some(single_instance) = &single_instance {
-                single_instance.watch(window, cx);
-            }
+                if let Some(single_instance) = &single_instance {
+                    cx.update(|cx| single_instance.watch(window, cx));
+                }
+
+                anyhow::Ok(())
+            })
+            .detach_and_log_err(cx);
         });
 }
