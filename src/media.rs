@@ -4,8 +4,6 @@ use anyhow::{Context as _, Result, bail};
 use base64::Engine as _;
 use std::path::{Path, PathBuf};
 
-/// 参考图上限（服务端限制：reference_image 最多 10 张）
-pub const MAX_IMAGES: usize = 10;
 /// 服务端限制：单张图片不超过 20MB
 const MAX_RAW_BYTES: u64 = 20 * 1024 * 1024;
 /// 超过该体积就先压缩，给 Base64 膨胀（约 +33%）留出余量

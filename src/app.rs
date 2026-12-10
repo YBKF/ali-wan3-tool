@@ -2,39 +2,38 @@
 //!
 //! 持久化约定：
 //! - 连接设置（API Key / 业务空间 ID / 地域 / 输出目录）在弹窗里编辑，点「保存」写入 config.json
-//! - 生成参数一旦被修改就自动写入 config.json（短暂防抖，避免连续点击写多次）
-//! - 提示词单独存到 prompt.txt，停止输入 3 秒后自动保存
+//! - 每个模型自己的参数页把生成参数写入 `config.<model>.json`
+//! - 提示词单独存到 prompt.txt，所有模型共用，停止输入 3 秒后自动保存
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use gpui_kit::base::{Link, StyledExt};
 use gpui_kit::component::status_bar::StatusBar;
-use gpui_kit::component::{ActiveTheme, Sizable};
 use gpui_kit::component::{
-    Disableable as _, WindowExt as _,
+    ActiveTheme, IndexPath, Sizable, WindowExt as _,
     button::{Button, ButtonVariants as _},
     dialog::DialogFooter,
     h_flex,
-    input::{Input, InputEvent, InputState, NumberInput, Textarea, TextareaState},
-    list::{List, ListState},
+    input::{InputEvent, InputState, Textarea, TextareaState},
     notification::Notification,
     progress::Progress,
+    select::{SearchableVec, Select, SelectEvent, SelectState},
     switch::Switch,
     v_flex,
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, ClickEvent, Context, Entity, ExternalPaths, PathPromptOptions, Render,
-    SharedString, Subscription, Window, div, px,
+    AnyElement, ClickEvent, Context, Entity, Render, SharedString, Subscription, Window, div, px,
 };
 use semver::Version;
 
 use crate::api::{self, CreateRequest, MediaItem, Parameters, RequestInput, Usage};
-use crate::config::{Config, MAX_DURATION, MIN_DURATION, MODELS, RATIOS, REGIONS, RESOLUTIONS};
+use crate::config::{self, Config, MODELS, ModelConfig, ModelSpec, REGIONS, model_spec};
 use crate::constants::VERSION;
-use crate::media::{self, RefImage};
-use crate::ref_images::RefImagesDelegate;
+use crate::media;
+use crate::params_panel::ParamsPanel;
 use crate::settings::SettingsForm;
 use crate::task::{
     self, Debouncer, Phase, PhaseKind, PollOutcome, ResultInfo, download_with_progress, offload,
@@ -46,15 +45,16 @@ use crate::ui::{self, Palette};
 
 /// 提示词停止输入后多久落盘
 const PROMPT_SAVE_DELAY: Duration = Duration::from_secs(3);
-/// 参数修改后多久落盘（防抖，连续点击只写一次）
+/// 连接设置修改后多久落盘（防抖，连续点击只写一次）
 const CONFIG_SAVE_DELAY: Duration = Duration::from_millis(400);
 /// 轮询期间每几次查询记一条通知，避免刷屏
 const POLL_LOG_EVERY: u32 = 4;
 
 /// 输出文件名带时间戳，避免同一秒内多次生成互相覆盖。
-fn output_path(output_dir: &str) -> PathBuf {
+fn output_path(output_dir: &str, spec: &ModelSpec) -> PathBuf {
     PathBuf::from(output_dir).join(format!(
-        "wan3-{}.mp4",
+        "{}-{}.mp4",
+        spec.file_prefix,
         chrono::Local::now().format("%Y%m%d-%H%M%S")
     ))
 }
@@ -72,19 +72,16 @@ pub struct WanApp {
     update_available_dialog_opened: bool,
 
     prompt: Entity<TextareaState>,
-    url_input: Entity<InputState>,
-    duration: Entity<InputState>,
-    smart_duration: bool,
-    resolution_index: usize,
-    ratio_index: usize,
-    model_index: usize,
-    audio: bool,
+
+    /// 当前模型家族（`ModelSpec::id`）
+    current_model: &'static str,
+    /// header 里的模型选择器
+    model_select: Entity<SelectState<SearchableVec<SharedString>>>,
+    /// 每个模型自己的参数页：启动时全部建好，切换只是换渲染对象
+    panels: HashMap<&'static str, Entity<ParamsPanel>>,
+
     /// 单实例模式：只在启动时读取，运行中改动下次启动才生效
     single_instance: bool,
-
-    images: Vec<RefImage>,
-    /// 参考图列表（虚拟化 + 拖拽重排）；顺序即「图1」「图2」的引用顺序
-    list_state: Entity<ListState<RefImagesDelegate>>,
 
     phase: Phase,
     /// 待推送的通知，在下一帧统一交给窗口右上角的 Notification 组件
@@ -92,29 +89,34 @@ pub struct WanApp {
     message: Option<SharedString>,
     result: Option<ResultInfo>,
 
-    /// 落盘防抖：参数与提示词各一份，互不干扰
+    /// 落盘防抖：连接设置与提示词各一份，互不干扰
     config_saver: Debouncer,
     prompt_saver: Debouncer,
     prompt_dirty: bool,
     prompt_status: Option<SharedString>,
 
     _prompt_subscription: Subscription,
-    _duration_subscription: Subscription,
+    _model_select_subscription: Subscription,
 }
 
 impl WanApp {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let config = Config::load();
+        let mut config = Config::load();
+        let current_model = model_spec(&config.model).id;
+        config.model = current_model.to_string();
+        let current_index = MODELS
+            .iter()
+            .position(|spec| spec.id == current_model)
+            .unwrap_or(0);
 
         let api_key = ui::text_input(window, cx, "sk-…", config.api_key.clone());
         let workspace_id = ui::text_input(
             window,
             cx,
-            "业务空间 ID，留空则用 dashscope.aliyuncs.com",
+            "业务空间 ID，例如 ws-xxxxxxxx",
             config.workspace_id.clone(),
         );
         let output_dir = ui::text_input(window, cx, "视频保存目录", config.output_dir.clone());
-        let url_input = ui::text_input(window, cx, "粘贴 https:// 图片地址", "");
         let prompt = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .rows(5)
@@ -123,53 +125,55 @@ impl WanApp {
         });
 
         let owner = cx.weak_entity();
-        let list_state = cx.new(|cx| ListState::new(RefImagesDelegate::new(owner), window, cx));
 
-        let smart_duration = config.duration < 0;
-        let duration_default = if smart_duration {
-            5
-        } else {
-            config.duration.clamp(MIN_DURATION, MAX_DURATION)
-        };
-        let duration = ui::number_input(
-            window,
-            cx,
-            duration_default.to_string(),
-            MIN_DURATION as f64..=MAX_DURATION as f64,
+        let model_items: Vec<SharedString> = MODELS
+            .iter()
+            .map(|spec| SharedString::from(spec.label))
+            .collect();
+        let model_select = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::new(model_items),
+                Some(IndexPath::new(current_index)),
+                window,
+                cx,
+            )
+        });
+
+        let model_select_subscription = cx.subscribe(
+            &model_select,
+            |this, _state, event: &SelectEvent<SearchableVec<SharedString>>, cx| {
+                let SelectEvent::Confirm(Some(value)) = event else {
+                    return;
+                };
+                if let Some(spec) = MODELS.iter().find(|spec| spec.label == value.as_ref()) {
+                    this.switch_model(spec, cx);
+                }
+            },
         );
+
+        // 两个模型的参数页都先建好：切换时不需要再从事件回调里拿 `Window`
+        let panels = MODELS
+            .iter()
+            .map(|spec| {
+                let panel_config = ModelConfig::load_for(spec);
+                let panel =
+                    cx.new(|cx| ParamsPanel::new(spec, panel_config, owner.clone(), window, cx));
+                (spec.id, panel)
+            })
+            .collect::<HashMap<_, _>>();
 
         let prompt_subscription = cx.subscribe(&prompt, |this, _state, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 this.mark_prompt_dirty(cx);
             }
         });
-        let duration_subscription =
-            cx.subscribe(&duration, |this, _state, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::Change) {
-                    this.mark_config_dirty(CONFIG_SAVE_DELAY, cx);
-                }
-            });
 
         Self {
             region_index: REGIONS
                 .iter()
                 .position(|(_, value)| *value == config.region)
                 .unwrap_or(0),
-            model_index: MODELS
-                .iter()
-                .position(|(_, value)| *value == config.model)
-                .unwrap_or(0),
-            resolution_index: RESOLUTIONS
-                .iter()
-                .position(|value| *value == config.resolution)
-                .unwrap_or(2),
-            ratio_index: RATIOS
-                .iter()
-                .position(|value| *value == config.ratio)
-                .unwrap_or(0),
-            audio: config.audio,
             single_instance: config.single_instance,
-            smart_duration,
             settings_auto_opened: false,
             update_available_dialog_opened: false,
             config,
@@ -177,10 +181,9 @@ impl WanApp {
             workspace_id,
             output_dir,
             prompt,
-            url_input,
-            duration,
-            images: Vec::new(),
-            list_state,
+            current_model,
+            model_select,
+            panels,
             phase: Phase::Idle,
             notifications: Vec::new(),
             message: None,
@@ -190,23 +193,35 @@ impl WanApp {
             prompt_dirty: false,
             prompt_status: None,
             _prompt_subscription: prompt_subscription,
-            _duration_subscription: duration_subscription,
+            _model_select_subscription: model_select_subscription,
         }
     }
 
-    // ---------------------------------------------------------------- 配置快照
+    // ---------------------------------------------------------------- 模型切换
 
-    /// 时长输入框的当前值，非法输入回落到 5 秒。
-    fn duration_seconds(&self, cx: &Context<Self>) -> i32 {
-        self.duration
-            .read(cx)
-            .value()
-            .to_string()
-            .trim()
-            .parse::<i32>()
-            .unwrap_or(5)
-            .clamp(MIN_DURATION, MAX_DURATION)
+    fn current_spec(&self) -> &'static ModelSpec {
+        model_spec(self.current_model)
     }
+
+    fn current_panel(&self) -> Option<Entity<ParamsPanel>> {
+        self.panels.get(self.current_model).cloned()
+    }
+
+    /// 切换模型家族：立即加载该模型自己的参数页与配置。
+    fn switch_model(&mut self, spec: &'static ModelSpec, cx: &mut Context<Self>) {
+        if self.current_model == spec.id {
+            return;
+        }
+        self.current_model = spec.id;
+        self.config.model = spec.id.to_string();
+        if let Err(error) = self.config.save() {
+            self.log(format!("配置保存失败：{error}"), cx);
+        }
+        self.log(format!("已切换到 {} 模型", spec.label), cx);
+        cx.notify();
+    }
+
+    // ---------------------------------------------------------------- 配置快照
 
     fn snapshot_config(&self, cx: &Context<Self>) -> Config {
         let mut config = self.config.clone();
@@ -214,16 +229,8 @@ impl WanApp {
         config.workspace_id = self.workspace_id.read(cx).value().trim().to_string();
         config.output_dir = self.output_dir.read(cx).value().trim().to_string();
         config.region = REGIONS[self.region_index].1.to_string();
-        config.model = MODELS[self.model_index].1.to_string();
-        config.resolution = RESOLUTIONS[self.resolution_index].to_string();
-        config.ratio = RATIOS[self.ratio_index].to_string();
-        config.audio = self.audio;
+        config.model = self.current_model.to_string();
         config.single_instance = self.single_instance;
-        config.duration = if self.smart_duration {
-            -1
-        } else {
-            self.duration_seconds(cx)
-        };
         config
     }
 
@@ -236,12 +243,12 @@ impl WanApp {
     }
 
     /// 过程信息，以 info 通知呈现。
-    fn log(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
+    pub(crate) fn log(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
         self.push_note(cx, Notification::info(message.into()));
     }
 
     /// 需要用户注意但不致命的问题，以 warning 通知呈现。
-    fn warn(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
+    pub(crate) fn warn(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
         let message = message.into();
         self.message = Some(SharedString::from(message.clone()));
         self.push_note(cx, Notification::warning(message));
@@ -383,8 +390,11 @@ impl WanApp {
                             .label("保存")
                             .primary()
                             .on_click(move |_, window, cx| {
-                                footer_form.update(cx, |form, cx| form.save(cx));
-                                window.close_dialog(cx);
+                                // 业务空间 ID 为空等情况保存会失败：保留弹窗让用户改
+                                let saved = footer_form.update(cx, |form, cx| form.save(cx));
+                                if saved {
+                                    window.close_dialog(cx);
+                                }
                             }),
                     ),
             )
@@ -427,144 +437,24 @@ impl WanApp {
         });
     }
 
-    // ---------------------------------------------------------------- 参考图
-
-    fn pick_local_images(&mut self, cx: &mut Context<Self>) {
-        let receiver = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: true,
-            prompt: Some(SharedString::from("选择参考图")),
-        });
-
-        cx.spawn(async move |this, cx| match receiver.await {
-            Ok(Ok(Some(paths))) => {
-                this.update(cx, |this, cx| this.add_local_paths(paths, cx))
-                    .ok();
-            }
-            Ok(Ok(None)) => {}
-            Ok(Err(error)) => {
-                this.update(cx, |this, cx| {
-                    this.warn(format!("打开文件选择器失败：{error}"), cx)
-                })
-                .ok();
-            }
-            Err(_) => {}
-        })
-        .detach();
-    }
-
-    fn add_local_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
-        let mut files: Vec<PathBuf> = paths.into_iter().filter(|path| path.is_file()).collect();
-        if files.is_empty() {
-            return;
-        }
-
-        let room = self.image_room(cx);
-        if room == 0 {
-            return;
-        }
-        if files.len() > room {
-            self.log(format!("最多再添加 {room} 张，已忽略多余的图片"), cx);
-            files.truncate(room);
-        }
-
-        self.log(format!("正在处理 {} 张图片…", files.len()), cx);
-        let decode = cx.background_executor().spawn(async move {
-            files
-                .into_iter()
-                .map(|path| {
-                    let prepared = media::prepare_local(&path);
-                    (path, prepared)
-                })
-                .collect::<Vec<_>>()
-        });
-
-        cx.spawn(async move |this, cx| {
-            let decoded = decode.await;
-            this.update(cx, |this, cx| {
-                for (path, result) in decoded {
-                    match result {
-                        Ok(image) => this.append_image(image, cx),
-                        Err(error) => this.warn(format!("{}：{error:#}", path.display()), cx),
-                    }
-                }
-            })
-            .ok();
-        })
-        .detach();
-    }
-
-    fn add_remote_image(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.image_room(cx) == 0 {
-            return;
-        }
-
-        let url = self.url_input.read(cx).value().trim().to_string();
-        match media::prepare_remote(&url) {
-            Ok(image) => {
-                self.append_image(image, cx);
-                self.url_input.update(cx, |state, cx| {
-                    state.set_value(SharedString::from(""), window, cx);
-                });
-                cx.notify();
-            }
-            Err(error) => self.warn(format!("{error:#}"), cx),
-        }
-    }
-
-    /// 剩余可添加的参考图数量（上限 10 张）；已经满了会提示一次并返回 0。
-    fn image_room(&mut self, cx: &mut Context<Self>) -> usize {
-        let room = media::MAX_IMAGES.saturating_sub(self.images.len());
-        if room == 0 {
-            self.warn("参考图最多 10 张", cx);
-        }
-        room
-    }
-
-    /// 追加一张参考图：记日志、刷新列表、重绘。
-    ///
-    /// 改 `self.images` 的唯一入口，保证列表与主视图不会走散。
-    fn append_image(&mut self, image: RefImage, cx: &mut Context<Self>) {
-        self.log(
-            format!("已添加参考图 {}（{}）", image.label, image.info),
-            cx,
-        );
-        self.images.push(image);
-        self.sync_image_list(cx);
-        cx.notify();
-    }
-
-    /// 把 `self.images` 整份灌进参考图列表。
-    ///
-    /// 只能在事件回调里调用：列表的重排/删除是自己改完 delegate 再写回主视图的，
-    /// 若在渲染期反过来读主视图会和它自己的 `Render` 借冲突。
-    fn sync_image_list(&mut self, cx: &mut Context<Self>) {
-        let items = self.images.clone();
-        self.list_state.update(cx, |state, cx| {
-            state.delegate_mut().reset(items);
-            cx.notify();
-        });
-    }
-
-    /// 参考图列表增删/重排后的回写入口。
-    pub(crate) fn apply_images(&mut self, images: Vec<RefImage>, cx: &mut Context<Self>) {
-        self.images = images;
-        cx.notify();
-    }
-
     /// 连接设置弹窗的落盘入口：写回地域并整体保存一次。
+    ///
+    /// 业务空间 ID 是必填项（接口只支持业务空间专属域名），为空时直接拒绝保存。
     pub(crate) fn apply_connection_settings(
         &mut self,
         region_index: usize,
         cx: &mut Context<Self>,
     ) -> anyhow::Result<()> {
+        if self.workspace_id.read(cx).value().trim().is_empty() {
+            anyhow::bail!("业务空间 ID 不能为空：接口仅支持业务空间专属域名");
+        }
+
         self.region_index = region_index;
         let config = self.snapshot_config(cx);
-        let saved = config.save();
+        config.save()?;
         self.config = config;
         cx.notify();
-        saved
+        Ok(())
     }
 
     // ---------------------------------------------------------------- 生成流程
@@ -638,38 +528,66 @@ impl WanApp {
             return;
         }
 
+        let spec = self.current_spec();
         let config = self.snapshot_config(cx);
+        let Some(panel) = self.current_panel() else {
+            self.warn("当前模型的参数页尚未初始化", cx);
+            return;
+        };
+        let model_config = panel.read(cx).snapshot(cx);
+        let images = panel.read(cx).images().to_vec();
+
         self.config = config.clone();
 
         let prompt = self.prompt.read(cx).value().trim().to_string();
+        let prompt_chars = prompt.chars().count();
 
         if config.api_key.is_empty() {
             self.warn("请先在「连接设置」里填写 API Key", cx);
+            return;
+        }
+        if config.workspace_id.is_empty() {
+            self.warn(
+                "请先在「连接设置」里填写业务空间 ID：接口仅支持业务空间专属域名",
+                cx,
+            );
             return;
         }
         if config.output_dir.is_empty() {
             self.warn("请填写输出目录", cx);
             return;
         }
-        if prompt.is_empty() && self.images.is_empty() {
+        if prompt.is_empty() && images.is_empty() {
             self.warn("提示词与参考图至少填入其一", cx);
             return;
         }
-        if self.images.len() > media::MAX_IMAGES {
-            self.warn("参考图最多 10 张", cx);
+        if images.len() > spec.max_images {
+            self.warn(format!("参考图最多 {} 张", spec.max_images), cx);
+            return;
+        }
+        if prompt_chars > spec.prompt_max_chars {
+            self.warn(
+                format!(
+                    "提示词最多 {} 字符（当前 {} 字符，中文按字符计），请精简后再提交",
+                    spec.prompt_max_chars, prompt_chars
+                ),
+                cx,
+            );
             return;
         }
 
         if let Err(error) = config.save() {
             self.log(format!("配置保存失败：{error}"), cx);
         }
+        if let Err(error) = model_config.save_for(spec) {
+            self.log(format!("模型参数保存失败：{error}"), cx);
+        }
 
         let request = CreateRequest {
-            model: config.model.clone(),
+            model: model_config.api_model(spec),
             input: RequestInput {
                 prompt: (!prompt.is_empty()).then(|| prompt.clone()),
-                media: self
-                    .images
+                media: images
                     .iter()
                     .map(|image| MediaItem {
                         kind: "reference_image".to_string(),
@@ -678,10 +596,10 @@ impl WanApp {
                     .collect(),
             },
             parameters: Parameters {
-                resolution: config.resolution.clone(),
-                ratio: config.ratio.clone(),
-                duration: config.duration,
-                audio: config.audio,
+                resolution: model_config.resolution.clone(),
+                ratio: model_config.ratio.clone(),
+                duration: model_config.duration,
+                audio: model_config.audio,
             },
         };
 
@@ -690,17 +608,23 @@ impl WanApp {
         self.phase = Phase::Submitting;
         self.log(
             format!(
-                "提交任务 model={} resolution={} ratio={} duration={} audio={} 参考图={}张",
-                config.model,
-                config.resolution,
-                config.ratio,
-                if config.duration < 0 {
+                "提交任务 {}（{}） model={} resolution={} ratio={} duration={} audio={} 参考图={}张",
+                spec.label,
+                if model_config.version == config::VERSION_PRIME {
+                    "优速版"
+                } else {
+                    "标准版"
+                },
+                request.model,
+                model_config.resolution,
+                model_config.ratio,
+                if model_config.duration < 0 {
                     "智能".to_string()
                 } else {
-                    format!("{}s", config.duration)
+                    format!("{}s", model_config.duration)
                 },
-                config.audio,
-                self.images.len()
+                model_config.audio,
+                images.len()
             ),
             cx,
         );
@@ -751,7 +675,7 @@ impl WanApp {
             match outcome {
                 Ok(PollOutcome::Succeeded { video_url, usage }) => {
                     let elapsed = started.elapsed();
-                    let destination = output_path(&create_config.output_dir);
+                    let destination = output_path(&create_config.output_dir, spec);
                     update_view(&this, cx, |app, cx| {
                         app.begin_download(elapsed, usage.as_ref(), cx)
                     });
@@ -789,13 +713,16 @@ impl WanApp {
         let workspace = self.workspace_id.read(cx).value().trim().to_string();
         let (region_name, region) = REGIONS[self.region_index];
         if workspace.is_empty() {
-            SharedString::from(format!("端点 dashscope.aliyuncs.com · {region_name}"))
+            SharedString::from(format!("未配置业务空间 ID · {region_name} 地域"))
         } else {
             SharedString::from(format!("端点 {workspace}.{region}.maas.aliyuncs.com"))
         }
     }
 
     fn render_header(&mut self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let spec = self.current_spec();
+        let busy = self.phase.is_busy();
+
         h_flex()
             .w_full()
             .items_center()
@@ -808,8 +735,14 @@ impl WanApp {
             .child(
                 v_flex()
                     .gap_1()
-                    .child(div().text_lg().child("万相 3.0 视频生成"))
-                    .child(ui::hint(p, "全能参考：参考图 + 提示词 → 视频")),
+                    .child(
+                        h_flex()
+                            .gap_3()
+                            .items_center()
+                            .child(div().text_lg().child(spec.title))
+                            .child(Select::new(&self.model_select).w(px(190.)).disabled(busy)),
+                    )
+                    .child(ui::hint(p, spec.hint)),
             )
             .child(
                 h_flex()
@@ -838,10 +771,13 @@ impl WanApp {
     }
 
     fn render_prompt(&mut self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let spec = self.current_spec();
         let status = self
             .prompt_status
             .clone()
             .unwrap_or_else(|| SharedString::from("已保存"));
+        let chars = self.prompt.read(cx).value().to_string().chars().count();
+
         let body = v_flex()
             .gap_2()
             .w_full()
@@ -858,7 +794,10 @@ impl WanApp {
             .child(ui::scroll_contained(Textarea::new(&self.prompt).w_full()))
             .child(ui::hint(
                 p,
-                "最多 20000 字符；用「图1」「图2」指代参考图的排列顺序。",
+                format!(
+                    "最多 {} 字符（当前 {chars} 字符）；用「图1」「图2」指代参考图的排列顺序。",
+                    spec.prompt_max_chars
+                ),
             ))
             .child(ui::hint(
                 p,
@@ -870,189 +809,6 @@ impl WanApp {
             .into_any_element();
 
         ui::section(p, Some("提示词 prompt"), None, body)
-    }
-
-    fn render_images(&mut self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        let count = self.images.len();
-
-        // 列表为空时换成一行提示，避免 0 高度的虚拟列表
-        let list: AnyElement = if count == 0 {
-            ui::hint(
-                p,
-                "还没有参考图：点击「选择本地图片」，或把图片直接拖进这个区域，也可以粘贴公网的图片地址。",
-            )
-        } else {
-            // 列表滚到边界后，滚轮不再带动外面整页
-            ui::scroll_contained(List::new(&self.list_state).max_h(px(ui::IMAGE_LIST_MAX_HEIGHT)))
-        };
-
-        let controls = h_flex()
-            .gap_2()
-            .w_full()
-            .child(
-                Button::new("pick-images")
-                    .label("选择本地图片")
-                    .primary()
-                    .on_click(
-                        cx.listener(|this, _: &ClickEvent, _, cx| this.pick_local_images(cx)),
-                    ),
-            )
-            .child(Input::new(&self.url_input).flex_1())
-            .child(
-                Button::new("add-remote-image")
-                    .label("添加链接")
-                    .outline()
-                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                        this.add_remote_image(window, cx)
-                    })),
-            )
-            .child(
-                Button::new("clear-images")
-                    .label("清空")
-                    .outline()
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.images.clear();
-                        this.sync_image_list(cx);
-                        cx.notify();
-                    })),
-            );
-
-        let body = v_flex()
-            .gap_3()
-            .w_full()
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(p.muted_fg)
-                    .child(SharedString::from(format!(
-                        "已选 {count}/{} 张 · 按住某一行拖动可调整顺序 · 本地图片自动转 Base64 上传（单张 ≤ 20MB，超限会自动压缩）",
-                        media::MAX_IMAGES
-                    ))),
-            )
-            .child(controls)
-            .child(list)
-            .can_drop(|drag: &dyn std::any::Any, _, _| drag.is::<ExternalPaths>())
-            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
-                this.add_local_paths(paths.paths().to_vec(), cx);
-            }))
-            .into_any_element();
-
-        ui::section(
-            p,
-            Some("参考图 reference_image"),
-            Some("最多 10 张参考图"),
-            body,
-        )
-    }
-
-    fn render_params(&mut self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        let resolution_options: Vec<(&'static str, &'static str)> =
-            RESOLUTIONS.iter().map(|value| (*value, *value)).collect();
-        let ratio_options: Vec<(&'static str, &'static str)> =
-            RATIOS.iter().map(|value| (*value, *value)).collect();
-        let model_options: Vec<(&'static str, &'static str)> = MODELS.to_vec();
-
-        let body = v_flex()
-            .gap_4()
-            .w_full()
-            .child(ui::field_row(
-                p,
-                "清晰度 resolution",
-                ui::segmented(
-                    "resolution",
-                    &resolution_options,
-                    RESOLUTIONS[self.resolution_index],
-                    cx,
-                    |this: &mut WanApp, value, cx| {
-                        if let Some(index) = RESOLUTIONS.iter().position(|v| *v == value) {
-                            this.resolution_index = index;
-                            this.mark_config_dirty(CONFIG_SAVE_DELAY, cx);
-                        }
-                    },
-                ),
-            ))
-            .child(ui::field_row(
-                p,
-                "比例 ratio",
-                ui::segmented(
-                    "ratio",
-                    &ratio_options,
-                    RATIOS[self.ratio_index],
-                    cx,
-                    |this: &mut WanApp, value, cx| {
-                        if let Some(index) = RATIOS.iter().position(|v| *v == value) {
-                            this.ratio_index = index;
-                            this.mark_config_dirty(CONFIG_SAVE_DELAY, cx);
-                        }
-                    },
-                ),
-            ))
-            .child(ui::field_row(
-                p,
-                "模型 model",
-                ui::segmented(
-                    "model",
-                    &model_options,
-                    MODELS[self.model_index].1,
-                    cx,
-                    |this: &mut WanApp, value, cx| {
-                        if let Some(index) = MODELS.iter().position(|(_, v)| *v == value) {
-                            this.model_index = index;
-                            this.mark_config_dirty(CONFIG_SAVE_DELAY, cx);
-                        }
-                    },
-                ),
-            ))
-            .child(
-                h_flex()
-                    .gap_6()
-                    .items_start()
-                    .w_full()
-                    .child(ui::field_row(
-                        p,
-                        "时长 duration（2~30 秒）",
-                        h_flex()
-                            .gap_3()
-                            .items_center()
-                            .child(
-                                NumberInput::new(&self.duration)
-                                    .w(px(120.))
-                                    .disabled(self.smart_duration),
-                            )
-                            .child(
-                                Switch::new("smart-duration")
-                                    .label("智能时长")
-                                    .checked(self.smart_duration)
-                                    .on_change(cx.listener(|this, checked: &bool, _, cx| {
-                                        this.smart_duration = *checked;
-                                        this.mark_config_dirty(CONFIG_SAVE_DELAY, cx);
-                                    })),
-                            )
-                            .into_any_element(),
-                    ))
-                    .child(ui::field_row(
-                        p,
-                        "声音 audio",
-                        Switch::new("audio-switch")
-                            .label("输出视频包含声音")
-                            .checked(self.audio)
-                            .on_change(cx.listener(|this, checked: &bool, _, cx| {
-                                this.audio = *checked;
-                                this.mark_config_dirty(CONFIG_SAVE_DELAY, cx);
-                            }))
-                            .into_any_element(),
-                    )),
-            )
-            .into_any_element();
-
-        ui::section(
-            p,
-            Some("生成参数 parameters"),
-            Some(
-                "修改后自动保存到 config.json；resolution / ratio / duration / audio 会原样写入请求体",
-            ),
-            body,
-        )
     }
 
     fn render_result(&mut self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
@@ -1220,10 +976,12 @@ impl Render for WanApp {
             });
         }
 
-        // 未配置 API Key 时自动弹出连接设置
+        // 未配置 API Key 或业务空间 ID 时自动弹出连接设置（两者都缺一不可）
         if !self.settings_auto_opened {
             self.settings_auto_opened = true;
-            if self.api_key.read(cx).value().trim().is_empty() {
+            if self.api_key.read(cx).value().trim().is_empty()
+                || self.workspace_id.read(cx).value().trim().is_empty()
+            {
                 let entity = cx.entity();
                 window.defer(cx, move |window, cx| {
                     entity.update(cx, |this, cx| this.open_settings_dialog(window, cx));
@@ -1285,11 +1043,17 @@ impl Render for WanApp {
         let p = ui::Palette::new(cx);
 
         let header = self.render_header(&p, cx);
-        let params = self.render_params(&p, cx);
-        let images = self.render_images(&p, cx);
+        let params_panel = self.current_panel();
         let prompt = self.render_prompt(&p, cx);
         let result = self.render_result(&p, cx);
         let footer = self.render_footer(&p, cx);
+
+        // 参数页按模型切换：每个模型有自己的实例，切换即换整页
+        let mut content = v_flex().w_full().gap_4().p_5();
+        if let Some(panel) = params_panel {
+            content = content.child(panel);
+        }
+        content = content.child(prompt).child(result);
 
         v_flex()
             .size_full()
@@ -1297,16 +1061,11 @@ impl Render for WanApp {
             .text_color(p.fg)
             .child(header)
             .child(
-                div().id("main-scroll").flex_1().overflow_y_scroll().child(
-                    v_flex()
-                        .w_full()
-                        .gap_4()
-                        .p_5()
-                        .child(params)
-                        .child(images)
-                        .child(prompt)
-                        .child(result),
-                ),
+                div()
+                    .id("main-scroll")
+                    .flex_1()
+                    .overflow_y_scroll()
+                    .child(content),
             )
             .child(footer)
     }

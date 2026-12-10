@@ -79,9 +79,8 @@ pub fn section(
 ) -> AnyElement {
     let mut head: gpui_kit::Div = v_flex().gap_1();
     if let Some(title) = title {
-        head = head.child(Label::new(title).id(ElementId::Name(
-            format!("section-title:{title}").into(),
-        )));
+        head = head
+            .child(Label::new(title).id(ElementId::Name(format!("section-title:{title}").into())));
     }
     if let Some(subtitle) = subtitle {
         head = head.child(hint(p, subtitle));

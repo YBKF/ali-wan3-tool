@@ -9,8 +9,9 @@
 //! | ---- | ---- |
 //! | [`api`] | 百炼接口：请求体、创建任务、查询任务、下载视频 |
 //! | [`app`] | 主视图：界面状态与渲染 |
-//! | [`config`] | 本地配置（`config.json` 与 `prompt.txt`） |
+//! | [`config`] | 本地配置（`config.json`、`config.<model>.json` 与 `prompt.txt`） |
 //! | [`media`] | 参考图校验、压缩与 Base64 编码 |
+//! | [`params_panel`] | 单个模型的参数配置页：参考图 + 生成参数 |
 //! | [`ref_images`] | 参考图列表：虚拟化 `List` 与拖拽重排 |
 //! | [`settings`] | 连接设置弹窗 |
 //! | [`single_instance`] | 单实例：重复启动时唤醒已运行的窗口 |
@@ -25,6 +26,7 @@ mod app;
 mod config;
 mod constants;
 mod media;
+mod params_panel;
 mod ref_images;
 mod settings;
 mod single_instance;
@@ -64,7 +66,7 @@ fn main() {
                 window_bounds: Some(WindowBounds::centered(None, size(px(1180.), px(880.)), cx)),
                 window_min_size: Some(size(px(960.), px(640.))),
                 titlebar: Some(TitlebarOptions {
-                    title: Some(SharedString::from("万相 3.0 视频生成工具")),
+                    title: Some(SharedString::from("阿里云视频生成工具")),
                     appears_transparent: false,
                     ..Default::default()
                 }),

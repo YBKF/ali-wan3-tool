@@ -1,7 +1,8 @@
-//! 阿里百炼 万相 3.0 视频生成 API：创建任务 + 轮询查询 + 下载结果。
+//! 阿里百炼视频生成 API（万相 3.0 / HappyWan）：创建任务 + 轮询查询 + 下载结果。
 //!
 //! 文档要点：
 //! - 必须携带 `X-DashScope-Async: enable`，只支持异步
+//! - 只支持业务空间专属域名，故端点由 `Config::endpoint_base` 统一校验
 //! - `reference_image` 与 `first_frame/last_frame` 互斥，本工具只用全能参考模式
 //! - 结果链接与 task_id 均只有 24 小时有效，故生成后立即下载
 
@@ -18,7 +19,17 @@ const CREATE_PATH: &str = "/api/v1/services/aigc/video-generation/video-synthesi
 const TASK_PATH: &str = "/api/v1/tasks/";
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(180);
+/// 参考图较多时 Base64 请求体会明显变大，创建任务按数量放宽超时（上限 15 分钟）。
+const CREATE_TIMEOUT_BASE: u64 = 180;
+const CREATE_TIMEOUT_PER_MEDIA: u64 = 15;
+const CREATE_TIMEOUT_MAX: u64 = 15 * 60;
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
+fn create_timeout(media_count: usize) -> Duration {
+    let secs = (CREATE_TIMEOUT_BASE + CREATE_TIMEOUT_PER_MEDIA * media_count as u64)
+        .min(CREATE_TIMEOUT_MAX);
+    Duration::from_secs(secs)
+}
 
 /// 统一失败出口：先打一条错误日志，再把原始错误交给调用方。
 ///
@@ -169,8 +180,8 @@ fn create_task_impl(config: &Config, request: &CreateRequest) -> Result<String> 
         bail!("请先填写 API Key");
     }
 
-    let url = format!("{}{CREATE_PATH}", config.endpoint_base());
-    let response = agent(REQUEST_TIMEOUT)
+    let url = format!("{}{CREATE_PATH}", config.endpoint_base()?);
+    let response = agent(create_timeout(request.input.media.len()))
         .post(&url)
         .header("Content-Type", "application/json")
         .header("Authorization", format!("Bearer {api_key}"))
@@ -219,7 +230,7 @@ pub fn query_task(config: &Config, task_id: &str) -> Result<TaskOutcome> {
 
 fn query_task_impl(config: &Config, task_id: &str) -> Result<TaskOutcome> {
     let api_key = config.api_key.trim();
-    let url = format!("{}{TASK_PATH}{task_id}", config.endpoint_base());
+    let url = format!("{}{TASK_PATH}{task_id}", config.endpoint_base()?);
 
     let mut response = agent(REQUEST_TIMEOUT)
         .get(&url)
@@ -413,6 +424,14 @@ mod tests {
         assert!(value["input"].get("prompt").is_none());
         assert_eq!(value["parameters"]["duration"], -1);
         assert_eq!(value["input"]["media"][0]["type"], "reference_image");
+    }
+
+    /// 图片越多，创建任务的超时越宽松（HappyWan 最多 50 张）。
+    #[test]
+    fn create_timeout_grows_with_media_count() {
+        assert_eq!(create_timeout(0), Duration::from_secs(180));
+        assert_eq!(create_timeout(10), Duration::from_secs(330));
+        assert_eq!(create_timeout(50), Duration::from_secs(900));
     }
 
     #[test]

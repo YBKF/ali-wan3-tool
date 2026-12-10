@@ -15,8 +15,8 @@ use gpui_kit::{
     img, px,
 };
 
-use crate::app::WanApp;
 use crate::media::RefImage;
+use crate::params_panel::ParamsPanel;
 use crate::ui::{self, Palette};
 
 /// 把第 `from` 项挪到第 `to` 位；越界或原地不动返回 `false`。
@@ -53,13 +53,13 @@ impl Render for DraggedImage {
 /// `List` 是虚拟化渲染，行数据必须由 delegate 自己持有：`render_item` 期间去读主视图
 /// 会和主视图自己的 `Render` 借冲突。所以这里持有一份副本，增删改后整份写回。
 pub struct RefImagesDelegate {
-    owner: WeakEntity<WanApp>,
+    owner: WeakEntity<ParamsPanel>,
     items: Vec<RefImage>,
     selected: Option<IndexPath>,
 }
 
 impl RefImagesDelegate {
-    pub fn new(owner: WeakEntity<WanApp>) -> Self {
+    pub fn new(owner: WeakEntity<ParamsPanel>) -> Self {
         Self {
             owner,
             items: Vec::new(),
@@ -90,7 +90,7 @@ impl RefImagesDelegate {
             return;
         };
         let items = self.items.clone();
-        owner.update(cx, |app, cx| app.apply_images(items, cx));
+        owner.update(cx, |panel, cx| panel.apply_images(items, cx));
     }
 }
 

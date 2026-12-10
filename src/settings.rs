@@ -26,6 +26,8 @@ pub struct SettingsForm {
     /// 草稿值：点「保存」才回写主视图
     region_index: usize,
     saved_hint: Option<SharedString>,
+    /// 上一条提示是否为成功（决定提示颜色，失败时弹窗不关闭）
+    saved_ok: bool,
 }
 
 impl SettingsForm {
@@ -43,6 +45,7 @@ impl SettingsForm {
             output_dir,
             region_index,
             saved_hint: None,
+            saved_ok: true,
         }
     }
 
@@ -71,8 +74,8 @@ impl SettingsForm {
         .detach();
     }
 
-    /// 回写主视图并落盘。
-    pub(crate) fn save(&mut self, cx: &mut Context<Self>) {
+    /// 回写主视图并落盘。返回是否成功（失败时调用方不应关闭弹窗）。
+    pub(crate) fn save(&mut self, cx: &mut Context<Self>) -> bool {
         let region_index = self.region_index;
 
         let outcome = self
@@ -82,11 +85,13 @@ impl SettingsForm {
             })
             .unwrap_or(Ok(()));
 
+        self.saved_ok = outcome.is_ok();
         self.saved_hint = Some(match outcome {
             Ok(()) => SharedString::from("已保存"),
             Err(error) => SharedString::from(format!("保存失败：{error}")),
         });
         cx.notify();
+        self.saved_ok
     }
 }
 
@@ -106,7 +111,7 @@ impl Render for SettingsForm {
             ))
             .child(ui::field_row(
                 &p,
-                "业务空间 ID（留空则回退经典 DashScope 域名）",
+                "业务空间 ID（必填，接口仅支持业务空间专属域名）",
                 Input::new(&self.workspace_id).w_full().into_any_element(),
             ))
             .child(ui::field_row(
@@ -147,7 +152,8 @@ impl Render for SettingsForm {
             ));
 
         if let Some(saved_hint) = self.saved_hint.clone() {
-            body = body.child(div().text_sm().text_color(p.primary).child(saved_hint));
+            let color = if self.saved_ok { p.primary } else { p.danger };
+            body = body.child(div().text_sm().text_color(color).child(saved_hint));
         }
 
         body.into_any_element()
