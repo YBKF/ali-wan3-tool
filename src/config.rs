@@ -1,12 +1,13 @@
 //! 本地配置持久化。
 //!
 //! 三类文件，各管一件事：
-//! - `config.json`：连接类设置（API Key / 业务空间 / 地域 / 输出目录 / 单实例 / 上次选中的模型）
+//! - `config.app.json`：连接类设置（API Key / 业务空间 / 地域 / 输出目录 / 单实例 / 上次选中的模型）
 //! - `config.<model>.json`：每个模型自己的生成参数，互不影响
 //! - `prompt.txt`：提示词，所有模型共用
 //!
-//! 旧版把所有字段混在 `config.json` 里；启动读取时会自动拆到对应模型的配置文件，
-//! 原文件备份为 `config.json.bak`。
+//! 旧版把所有字段混在 `config.json` 里；启动读取时会自动迁移：
+//! 模型参数拆到各自的模型文件，连接设置写入 `config.app.json`，
+//! 然后把 `config.json` 改名为 `config.json.bak`。
 
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
@@ -23,7 +24,9 @@ pub const REGIONS: &[(&str, &str)] = &[
 ];
 
 /// 连接配置文件名。
-const CONNECTION_FILE: &str = "config.json";
+const CONNECTION_FILE: &str = "config.app.json";
+/// 旧版连接配置文件名（迁移后旧文件改名为 `config.json.bak`）。
+const LEGACY_CONNECTION_FILE: &str = "config.json";
 
 /// `parameters.resolution`
 pub const RESOLUTIONS: &[&str] = &["480P", "720P", "1080P"];
@@ -78,7 +81,7 @@ pub const WAN: ModelSpec = ModelSpec {
     file_prefix: "wan3",
     duration_min: 2,
     duration_max: 30,
-    default_duration: 5,
+    default_duration: -1,
     default_audio: false,
     prompt_max_chars: 20000,
     max_images: 10,
@@ -122,7 +125,7 @@ pub fn spec_for_api_model(api_model: &str) -> (&'static ModelSpec, &'static str)
     (&MODELS[0], VERSION_STANDARD)
 }
 
-/// 连接类设置，写入 `config.json`。
+/// 连接类设置，写入 `config.app.json`。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -169,7 +172,8 @@ impl Default for ModelConfig {
             version: VERSION_STANDARD.to_string(),
             resolution: "1080P".to_string(),
             ratio: "adaptive".to_string(),
-            duration: 5,
+            // 所有模型默认智能时长
+            duration: -1,
             audio: false,
         }
     }
@@ -199,20 +203,30 @@ impl Config {
     }
 
     pub fn load() -> Self {
-        let dir = Self::dir();
-        let Ok(text) = std::fs::read_to_string(dir.join(CONNECTION_FILE)) else {
-            return Self::default();
-        };
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
-            return Self::default();
-        };
-        Self::load_from_value(&dir, value)
+        Self::load_from_dir(&Self::dir())
     }
 
-    fn load_from_value(dir: &Path, value: serde_json::Value) -> Self {
+    fn load_from_dir(dir: &Path) -> Self {
+        // 新配置优先：存在就直接用
+        if let Ok(text) = std::fs::read_to_string(dir.join(CONNECTION_FILE))
+            && let Ok(value) = serde_json::from_str::<serde_json::Value>(&text)
+        {
+            return Self::load_from_value(&value);
+        }
+
+        // 没有 config.app.json：把旧的 config.json 迁移过来
+        if let Ok(text) = std::fs::read_to_string(dir.join(LEGACY_CONNECTION_FILE))
+            && let Ok(value) = serde_json::from_str::<serde_json::Value>(&text)
+        {
+            Self::migrate_legacy_at(dir, &value);
+            return Self::load_from_value(&value);
+        }
+
+        Self::default()
+    }
+
+    fn load_from_value(value: &serde_json::Value) -> Self {
         let mut config: Config = serde_json::from_value(value.clone()).unwrap_or_default();
-        // 老版本的模型参数混在连接配置里：先搬到各自的模型文件
-        Self::migrate_legacy_at(dir, &value);
         // 老配置里的 model 可能是 `wan3.0-video-prime`，统一收敛成家族标识
         config.model = model_spec(&config.model).id.to_string();
         config
@@ -268,51 +282,57 @@ impl Config {
         ))
     }
 
-    /// 把旧配置里的模型参数搬进 `config.<model>.json`，并把连接配置重写成纯连接字段。
+    /// 把旧版 `config.json` 迁移到新布局：
     ///
-    /// 已经存在模型配置文件时不覆盖（用户可能已经在新版本里改过参数）。
+    /// 1. 带 `model` 字段的老配置：模型参数拆到 `config.<model>.json`（已存在则不覆盖）
+    /// 2. 连接设置写入 `config.app.json`
+    /// 3. 旧文件改名为 `config.json.bak`，避免下次启动重复迁移
     fn migrate_legacy_at(dir: &Path, value: &serde_json::Value) -> Option<()> {
-        let legacy_model = value.get("model")?.as_str()?;
-        let (spec, version) = spec_for_api_model(legacy_model);
+        if let Some(legacy_model) = value.get("model").and_then(|value| value.as_str()) {
+            let (spec, version) = spec_for_api_model(legacy_model);
+            let model_path = dir.join(model_file_name(spec));
 
-        let model_path = dir.join(model_file_name(spec));
-        if model_path.exists() {
-            return None;
+            if !model_path.exists() {
+                let legacy = ModelConfig {
+                    version: version.to_string(),
+                    resolution: value
+                        .get("resolution")
+                        .and_then(|value| value.as_str())
+                        .unwrap_or("1080P")
+                        .to_string(),
+                    ratio: value
+                        .get("ratio")
+                        .and_then(|value| value.as_str())
+                        .unwrap_or("adaptive")
+                        .to_string(),
+                    duration: value
+                        .get("duration")
+                        .and_then(|value| value.as_i64())
+                        .unwrap_or(-1)
+                        .clamp(i32::MIN as i64, i32::MAX as i64)
+                        as i32,
+                    audio: value
+                        .get("audio")
+                        .and_then(|value| value.as_bool())
+                        .unwrap_or(false),
+                }
+                .sanitize(spec);
+
+                legacy.save_to(&model_path).ok()?;
+            }
         }
 
-        let legacy = ModelConfig {
-            version: version.to_string(),
-            resolution: value
-                .get("resolution")
-                .and_then(|value| value.as_str())
-                .unwrap_or("1080P")
-                .to_string(),
-            ratio: value
-                .get("ratio")
-                .and_then(|value| value.as_str())
-                .unwrap_or("adaptive")
-                .to_string(),
-            duration: value
-                .get("duration")
-                .and_then(|value| value.as_i64())
-                .unwrap_or(5)
-                .clamp(i32::MIN as i64, i32::MAX as i64) as i32,
-            audio: value
-                .get("audio")
-                .and_then(|value| value.as_bool())
-                .unwrap_or(false),
-        }
-        .sanitize(spec);
-
-        legacy.save_to(&model_path).ok()?;
-
-        let connection_path = dir.join(CONNECTION_FILE);
-        let _ = std::fs::copy(&connection_path, dir.join("config.json.bak"));
-
+        // 连接设置单独落到 config.app.json
         let mut connection: Config = serde_json::from_value(value.clone()).ok()?;
         // 老配置里的 model 可能是 `wan3.0-video-prime`，连接文件里统一存家族标识
-        connection.model = spec.id.to_string();
-        let _ = connection.save_to_dir(dir);
+        connection.model = model_spec(&connection.model).id.to_string();
+        connection.save_to_dir(dir).ok()?;
+
+        let legacy_path = dir.join(LEGACY_CONNECTION_FILE);
+        let backup_path = dir.join("config.json.bak");
+        let _ = std::fs::remove_file(&backup_path);
+        let _ = std::fs::rename(&legacy_path, &backup_path);
+
         Some(())
     }
 
@@ -460,13 +480,15 @@ mod tests {
         assert_eq!(prompt.file_name().unwrap(), "prompt.txt");
     }
 
-    /// 两个模型首次创建都默认无声；HappyWan 默认智能时长。
+    /// 所有模型首次创建都默认：无声音、智能时长、1080P。
     #[test]
-    fn new_model_config_is_silent_by_default() {
-        assert!(!ModelConfig::new_for(&WAN).audio);
-        assert!(!ModelConfig::new_for(&HAPPYWAN).audio);
-        assert_eq!(ModelConfig::new_for(&HAPPYWAN).duration, -1);
-        assert_eq!(ModelConfig::new_for(&WAN).duration, 5);
+    fn new_model_config_uses_shared_defaults() {
+        for spec in MODELS {
+            let config = ModelConfig::new_for(spec);
+            assert!(!config.audio, "{} 默认应无声", spec.id);
+            assert_eq!(config.duration, -1, "{} 默认应为智能时长", spec.id);
+            assert_eq!(config.resolution, "1080P", "{} 默认清晰度", spec.id);
+        }
     }
 
     /// 版本与 API 模型名一一对应。
@@ -505,9 +527,10 @@ mod tests {
         assert_eq!(smart.duration, -1);
     }
 
-    /// 旧版 config.json 里的模型参数会被搬到 `config.<model>.json`。
+    /// 旧版 `config.json` 会被拆成 `config.app.json` + `config.<model>.json`，
+    /// 原文件改名为 `config.json.bak`。
     #[test]
-    fn legacy_config_moves_model_parameters_into_its_own_file() {
+    fn legacy_config_is_split_into_app_and_model_files() {
         let dir = std::env::temp_dir()
             .join("ali-wan3-tool-tests")
             .join("migrate");
@@ -524,14 +547,17 @@ mod tests {
             "audio": true
         });
         std::fs::write(
-            dir.join(CONNECTION_FILE),
+            dir.join(LEGACY_CONNECTION_FILE),
             serde_json::to_string_pretty(&legacy).unwrap(),
         )
         .unwrap();
 
-        let config = Config::load_from_value(&dir, legacy);
+        let config = Config::load_from_dir(&dir);
+        assert_eq!(config.api_key, "sk-1");
+        assert_eq!(config.workspace_id, "ws-1");
         assert_eq!(config.model, "wan3.0-video");
 
+        // 模型参数落到自己的文件，越界时长被收敛
         let spec = model_spec("wan3.0-video");
         let model_config = ModelConfig::load_from(&dir.join(model_file_name(spec)), spec);
         assert_eq!(model_config.version, VERSION_PRIME);
@@ -541,13 +567,17 @@ mod tests {
         assert_eq!(model_config.duration, 30);
         assert!(model_config.audio);
 
-        // 连接文件里只剩连接字段，并已备份
+        // 连接设置写进 config.app.json，且只剩连接字段
         let cleaned: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(dir.join(CONNECTION_FILE)).unwrap())
                 .unwrap();
+        assert_eq!(cleaned["api_key"], "sk-1");
+        assert_eq!(cleaned["model"], "wan3.0-video");
         assert!(cleaned.get("resolution").is_none());
         assert!(cleaned.get("duration").is_none());
-        assert_eq!(cleaned["model"], "wan3.0-video");
+
+        // 旧文件已改名为备份，不会重复迁移
+        assert!(!dir.join(LEGACY_CONNECTION_FILE).exists());
         assert!(dir.join("config.json.bak").exists());
     }
 }

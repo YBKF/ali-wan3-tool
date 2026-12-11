@@ -9,7 +9,7 @@
 //! | ---- | ---- |
 //! | [`api`] | 百炼接口：请求体、创建任务、查询任务、下载视频 |
 //! | [`app`] | 主视图：界面状态与渲染 |
-//! | [`config`] | 本地配置（`config.json`、`config.<model>.json` 与 `prompt.txt`） |
+//! | [`config`] | 本地配置（`config.app.json`、`config.<model>.json` 与 `prompt.txt`） |
 //! | [`media`] | 参考图校验、压缩与 Base64 编码 |
 //! | [`params_panel`] | 单个模型的参数配置页：参考图 + 生成参数 |
 //! | [`ref_images`] | 参考图列表：虚拟化 `List` 与拖拽重排 |
