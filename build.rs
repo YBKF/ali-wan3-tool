@@ -15,7 +15,7 @@ fn main() {
         let mut res = winresource::WindowsResource::new();
         res.set_icon(&icon_path.to_string_lossy())
             .set("CompanyName", "YBKF")
-            .set("FileDescription", "通义阿里云视频生成工具")
+            .set("FileDescription", "阿里云视频生成工具")
             .set("InternalName", "ali-wan3-tool")
             .set("FileVersion", &version);
         res.compile().unwrap();
